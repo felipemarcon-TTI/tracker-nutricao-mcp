@@ -723,7 +723,7 @@ def contexto_peso(data: str = None) -> str:
     mm14 = round(sum(float(x["weight_kg"]) for x in p14) / len(p14), 2) if len(p14) >= 3 else None
     na_avg = float(ctx["na"] or 0)
     resultado = {
-        "data_pesagem": d, "peso_registrado_kg": float(atual[0]["weight_kg"]),
+        "data_consulta": d, "data_pesagem": peso_data, "peso_registrado_kg": float(atual[0]["weight_kg"]),
         "peso_anterior": {"data": str(anterior[0]["measurement_date"]), "peso_kg": float(anterior[0]["weight_kg"])} if anterior else None,
         "contexto_3_dias_anteriores": {
             "media_sodio_mg": round(na_avg), "meta_sodio_mg": METAS["na"],
