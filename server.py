@@ -313,7 +313,7 @@ def registrar_refeicao(
         "calories,protein_g,carbs_g,fat_g,fiber_g,calcium_mg,iron_mg,magnesium_mg,"
         "potassium_mg,sodium_mg,vitamin_c_mg,vitamin_d_mcg,vitamin_b12_mcg,zinc_mg,folate_mcg,"
         "cooking_state,portion_weight_g,portion_basis) "
-        "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) RETURNING id",
+        "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) RETURNING id",
         [mt, tipo, descricao, seguiu_plano, notas,
          calorias, proteina_g, carbs_g, gordura_g, fibra_g,
          calcio_mg, ferro_mg, magnesio_mg, potassio_mg, sodio_mg,
@@ -658,7 +658,10 @@ def comparativo_semana_fds(semanas: int = 2) -> str:
 
 @mcp.tool()
 def aderencia_treino(semanas: int = 2) -> str:
-    """Compara treinos realizados vs planejados. Usa split_day para detectar grupos negligenciados."""
+    """Compara treinos realizados vs planejados E cobertura de split.
+    aderencia_pct = (treinos_realizados / meta_semanal) x (grupos_cobertos / grupos_esperados) —
+    3 sessoes de Pull seguidas cumprindo a meta de frequencia mas negligenciando Push/Legs
+    NAO pontua 100%, porque a cobertura entra multiplicando, nao so aparece a parte como aviso."""
     plano = db_q("SELECT days_per_week_min, days_per_week_max, split_type, cardio_days FROM training_plan WHERE is_active=TRUE ORDER BY id DESC LIMIT 1")
     if not plano:
         return "Nenhum plano de treino ativo. Crie um na tabela training_plan."
@@ -674,8 +677,14 @@ def aderencia_treino(semanas: int = 2) -> str:
         grupos_treinados = list({r["split_day"] for r in realizados if r["split_day"]})
         grupos_neg = sorted(split_grupos - set(grupos_treinados)) if split_grupos else []
         n_real = len(realizados)
-        ader = min(round(n_real / max(p["days_per_week_min"], 1) * 100, 1), 100.0)
-        resultado_semanas.append({"semana": f"{seg_s} a {dom_s}", "treinos_realizados": n_real, "treinos_pulados": int(pulados), "aderencia_pct": ader, "grupos_treinados": grupos_treinados, "grupos_negligenciados": grupos_neg})
+        ader_freq = min(n_real / max(p["days_per_week_min"], 1), 1.0)
+        cobertura = len(set(grupos_treinados) & split_grupos) / len(split_grupos) if split_grupos else 1.0
+        ader = round(ader_freq * cobertura * 100, 1)
+        resultado_semanas.append({
+            "semana": f"{seg_s} a {dom_s}", "treinos_realizados": n_real, "treinos_pulados": int(pulados),
+            "aderencia_pct": ader, "cobertura_split_pct": round(cobertura * 100, 1),
+            "grupos_treinados": grupos_treinados, "grupos_negligenciados": grupos_neg,
+        })
     resultado = {"plano": {"min_por_semana": p["days_per_week_min"], "max_por_semana": p["days_per_week_max"], "split": p["split_type"]}, "semanas": resultado_semanas}
     return json.dumps(resultado, default=str, ensure_ascii=False, indent=2)
 
@@ -702,10 +711,14 @@ def contexto_peso(data: str = None) -> str:
         "  GROUP BY dia"
         ") SELECT AVG(sodio) as na, AVG(kcal) as kcal, AVG(carbs) as carbs FROM totais_dia",
         [d3_ini, d3_fim])[0]
-    d7_ini = (datetime.fromisoformat(d + "T00:00:00").replace(tzinfo=LISBOA) - timedelta(days=6)).strftime("%Y-%m-%d")
-    d14_ini = (datetime.fromisoformat(d + "T00:00:00").replace(tzinfo=LISBOA) - timedelta(days=13)).strftime("%Y-%m-%d")
-    p7 = db_q("SELECT weight_kg FROM body_metrics WHERE measurement_date BETWEEN %s AND %s AND weight_kg IS NOT NULL", [d7_ini, d])
-    p14 = db_q("SELECT weight_kg FROM body_metrics WHERE measurement_date BETWEEN %s AND %s AND weight_kg IS NOT NULL", [d14_ini, d])
+    # Janela ancorada em peso_data (a pesagem sendo interpretada), NAO em `d` (data da consulta).
+    # Se passar dias sem pesar e `data` nao for informado, `d` = hoje fica sem peso proprio, e
+    # uma janela ancorada em `d` cai num periodo vazio mesmo havendo pesagens recentes o
+    # suficiente para calcular a media movel em torno da ultima pesagem real.
+    d7_ini = (datetime.fromisoformat(peso_data + "T00:00:00").replace(tzinfo=LISBOA) - timedelta(days=6)).strftime("%Y-%m-%d")
+    d14_ini = (datetime.fromisoformat(peso_data + "T00:00:00").replace(tzinfo=LISBOA) - timedelta(days=13)).strftime("%Y-%m-%d")
+    p7 = db_q("SELECT weight_kg FROM body_metrics WHERE measurement_date BETWEEN %s AND %s AND weight_kg IS NOT NULL", [d7_ini, peso_data])
+    p14 = db_q("SELECT weight_kg FROM body_metrics WHERE measurement_date BETWEEN %s AND %s AND weight_kg IS NOT NULL", [d14_ini, peso_data])
     mm7 = round(sum(float(x["weight_kg"]) for x in p7) / len(p7), 2) if len(p7) >= 2 else None
     mm14 = round(sum(float(x["weight_kg"]) for x in p14) / len(p14), 2) if len(p14) >= 3 else None
     na_avg = float(ctx["na"] or 0)
@@ -1072,7 +1085,28 @@ def sinal_deload(sessoes: int = 6) -> str:
     energias = [r["energy_level"] for r in rows if r["energy_level"] is not None]
     sonos = [r["sleep_quality"] for r in rows if r["sleep_quality"] is not None]
 
+    # Contexto nutricional do dia anterior a ultima sessao — energia baixa/RPE alto pode ter
+    # causa nutricional (deficit de carbo/caloria do dia anterior), nao so acumulo de fadiga de
+    # treino. Calculado sempre (nao so quando ha sinal) para dar contexto de qualquer forma.
+    dia_sessao = str(rows[-1]["workout_date"])
+    dia_anterior = (datetime.fromisoformat(dia_sessao + "T00:00:00") - timedelta(days=1)).strftime("%Y-%m-%d")
+    nutri_ant = db_q(
+        "SELECT COALESCE(SUM(calories),0) as cal, COALESCE(SUM(carbs_g),0) as carbs FROM meals "
+        "WHERE (meal_time AT TIME ZONE 'Europe/Lisbon')::date = %s", [dia_anterior])[0]
+    meta_ant = _metas_em(dia_anterior)
+    pct_cal_ant = round(float(nutri_ant["cal"]) / meta_ant["cal"] * 100, 0) if meta_ant["cal"] else 0
+    pct_carbs_ant = round(float(nutri_ant["carbs"]) / meta_ant["carbs"] * 100, 0) if meta_ant["carbs"] else 0
+    contexto_nutricional = {
+        "data": dia_anterior, "pct_calorias_vs_meta": pct_cal_ant, "pct_carboidrato_vs_meta": pct_carbs_ant,
+    }
+
     sinais, indisponiveis = [], []
+    if pct_cal_ant < 80 or pct_carbs_ant < 80:
+        sinais.append(
+            f"dia anterior a ultima sessao ({dia_anterior}) abaixo da meta "
+            f"(calorias {pct_cal_ant:.0f}%, carboidrato {pct_carbs_ant:.0f}%) — hipotese nutricional "
+            f"para energia baixa/RPE alto, avaliar antes de atribuir so a fadiga acumulada de treino"
+        )
     tv = tendencia(volumes)
     if tv is not None and tv < 0 and volumes[0] > 0 and abs(tv) / volumes[0] > 0.1:
         sinais.append(f"volume de treino caindo (~{abs(tv) / volumes[0] * 100:.0f}% entre a 1a e a 2a metade do periodo)")
@@ -1101,6 +1135,7 @@ def sinal_deload(sessoes: int = 6) -> str:
         "sessoes_avaliadas": len(rows),
         "sinais_de_fadiga": sinais,
         "dados_indisponiveis_ou_sem_variacao": indisponiveis,
+        "contexto_nutricional_dia_anterior": contexto_nutricional,
         "recomendacao": "considerar deload (~40% menos volume por 1 semana)" if len(sinais) >= 2 else "sem sinal forte de deload no momento",
     }
     return json.dumps(resultado, default=str, ensure_ascii=False, indent=2)
