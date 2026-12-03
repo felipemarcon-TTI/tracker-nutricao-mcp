@@ -201,3 +201,13 @@ CREATE INDEX IF NOT EXISTS idx_body_metrics_date ON body_metrics(measurement_dat
 CREATE INDEX IF NOT EXISTS idx_workouts_date ON workouts(workout_date);
 CREATE INDEX IF NOT EXISTS idx_workout_sets_workout ON workout_sets(workout_id);
 CREATE INDEX IF NOT EXISTS idx_workout_sets_exercise ON workout_sets(exercise_id);
+
+-- Migration v6 -- staging do export REST API do Health Auto Export (JSON bruto, antes de mapear)
+CREATE TABLE IF NOT EXISTS health_ingest_raw (
+    id SERIAL PRIMARY KEY,
+    received_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    payload JSONB NOT NULL,
+    size_bytes INTEGER,
+    content_type VARCHAR(100),
+    processed_at TIMESTAMPTZ
+);
