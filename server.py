@@ -1,4 +1,4 @@
-import os, re, json, secrets, time, pathlib, threading, unicodedata
+import os, re, json, secrets, time, pathlib, threading, unicodedata, hmac
 from contextlib import contextmanager
 from datetime import datetime, timezone, timedelta
 try:
@@ -14,6 +14,7 @@ from mcp.server.fastmcp import FastMCP
 from starlette.requests import Request
 from starlette.responses import JSONResponse, HTMLResponse, RedirectResponse, Response
 from starlette.middleware.base import BaseHTTPMiddleware
+from starlette.concurrency import run_in_threadpool
 
 PORT = int(os.environ.get("PORT", 8000))
 DATABASE_URL = os.environ.get("DATABASE_URL", "")
@@ -265,6 +266,15 @@ def inicializar_banco() -> str:
     # ID via executar_sql (nomes divergem de seed.sql); exercicios novos nascem sem classificacao
     # e aparecem em "exercicios_sem_classificacao" ate serem classificados manualmente.
     try: db_e("ALTER TABLE exercises ADD COLUMN IF NOT EXISTS muscle_group_norm VARCHAR(30);")
+    except Exception: pass
+    # Migration v6 -- staging do export REST API do Health Auto Export (JSON bruto)
+    try:
+        db_e(
+            "CREATE TABLE IF NOT EXISTS health_ingest_raw ("
+            "id SERIAL PRIMARY KEY, received_at TIMESTAMPTZ NOT NULL DEFAULT NOW(), "
+            "payload JSONB NOT NULL, size_bytes INTEGER, content_type VARCHAR(100), "
+            "processed_at TIMESTAMPTZ);"
+        )
     except Exception: pass
     r = db_q("SELECT COUNT(*) as n FROM exercises")
     t = db_q("SELECT table_name FROM information_schema.tables WHERE table_schema = 'public' ORDER BY table_name")
@@ -1326,7 +1336,49 @@ async def oauth_tok(request: Request) -> JSONResponse:
         return JSONResponse({"access_token":AUTH_TOKEN,"token_type":"Bearer","expires_in":86400})
     return JSONResponse({"error":"unsupported_grant_type"},status_code=400)
 
-_OPEN = {"/.well-known/oauth-authorization-server","/oauth/authorize","/oauth/token","/","/sse"}
+# Receptor do export REST API do Health Auto Export. Chave propria (HEALTH_INGEST_KEY),
+# separada do MCP_AUTH_TOKEN; sem a variavel configurada o endpoint recusa tudo (fail closed).
+# Por ora so guarda o JSON bruto em health_ingest_raw — o mapeamento para as tabelas de
+# dominio vem depois de ver o formato real que o app envia.
+HEALTH_INGEST_KEY = os.environ.get("HEALTH_INGEST_KEY", "")
+HEALTH_INGEST_MAX_BYTES = int(os.environ.get("HEALTH_INGEST_MAX_BYTES", str(25 * 1024 * 1024)))
+
+@mcp.custom_route("/health-ingest", methods=["POST"])
+async def health_ingest(request: Request) -> JSONResponse:
+    if not HEALTH_INGEST_KEY:
+        return JSONResponse({"error": "ingest_not_configured"}, status_code=503)
+    sent = request.headers.get("x-api-key", "")
+    if not sent:
+        auth = request.headers.get("authorization", "")
+        if auth.lower().startswith("bearer "):
+            sent = auth[7:].strip()
+    if not hmac.compare_digest(sent.encode(), HEALTH_INGEST_KEY.encode()):
+        return JSONResponse({"error": "unauthorized"}, status_code=401)
+    try:
+        declared = int(request.headers.get("content-length") or 0)
+    except ValueError:
+        declared = 0
+    if declared > HEALTH_INGEST_MAX_BYTES:
+        return JSONResponse({"error": "payload_too_large"}, status_code=413)
+    raw = await request.body()
+    if len(raw) > HEALTH_INGEST_MAX_BYTES:
+        return JSONResponse({"error": "payload_too_large"}, status_code=413)
+    try:
+        text = raw.decode("utf-8")
+        json.loads(text)
+    except Exception:
+        return JSONResponse({"error": "invalid_json"}, status_code=400)
+    try:
+        rid = await run_in_threadpool(
+            db_e,
+            "INSERT INTO health_ingest_raw (payload, size_bytes, content_type) VALUES (%s::jsonb, %s, %s) RETURNING id",
+            [text, len(raw), request.headers.get("content-type", "")],
+        )
+    except Exception as ex:
+        return JSONResponse({"error": "db_error", "detail": type(ex).__name__}, status_code=500)
+    return JSONResponse({"ok": True, "id": rid, "bytes": len(raw)})
+
+_OPEN = {"/.well-known/oauth-authorization-server","/oauth/authorize","/oauth/token","/","/sse","/health-ingest"}
 
 class _Auth(BaseHTTPMiddleware):
     async def dispatch(self, request: Request, call_next):
